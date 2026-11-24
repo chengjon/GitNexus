@@ -44,6 +44,15 @@ export interface CallCompatibilityWorkerDone {
   errors: { context: string; message: string }[];
 }
 
+/**
+ * Main → worker stop request. Sent only after the main side has timed the
+ * check out; the entry exits its thread at its next safe point. terminate()
+ * is never used — see checkCallCompatibilityInWorker.
+ */
+export interface CallCompatibilityWorkerStop {
+  type: 'stop';
+}
+
 /** Sibling entry file + tsx loader args; `.ts` beside this module in dev, `.js` in dist. */
 export function callCompatibilityWorkerEntry(): { path: string; execArgv: string[] } {
   const self = fileURLToPath(import.meta.url);
@@ -93,15 +102,32 @@ export async function checkCallCompatibilityInWorker(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      void worker.terminate();
+      // No terminate() here: an 'error' or unexpected 'exit' means the thread
+      // is already dying or dead, and terminate() aimed at a thread inside a
+      // native call aborts the whole process (see the timeout path below).
       reject(error);
     };
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      // A wedged worker must be force-killed: this is the hard timeout.
-      void worker.terminate();
+      // NEVER terminate() here. The hard timeout exists because the check can
+      // still be mid-native (tree-sitter parses caller sources for minutes on
+      // large diffs — factor-pool 2026-11-23/24), and terminate() aimed at a
+      // thread inside native code throws `Napi::Error` in C++ and SIGABRTs
+      // the whole CLI/server process (reproduced 2026-11-24: exit 134, core
+      // dump — same pattern as #2432). It cannot be proven safe from outside,
+      // so the worker is never force-killed at all: ask it to stop at its
+      // next safe point and keep it ref'd so this process cannot exit while
+      // it still holds native state. The report above is already honest —
+      // `complete: false` with `signature-check-timed-out` means unseen, not
+      // unaffected.
+      try {
+        worker.postMessage({ type: 'stop' });
+      } catch {
+        // The worker may have exited between the settle and this post; the
+        // timeout report stands either way.
+      }
       resolve({
         findings: [],
         complete: false,
@@ -116,7 +142,12 @@ export async function checkCallCompatibilityInWorker(
           void queryCompatibilityCallers(graph, message.ids, message.relationTypes, onError)
             .catch(() => null)
             .then((rows) => {
-              if (!settled) worker.postMessage({ type: 'callers', id: message.id, rows });
+              if (settled) return;
+              try {
+                worker.postMessage({ type: 'callers', id: message.id, rows });
+              } catch {
+                // The worker may have stopped after this query was issued.
+              }
             });
           return;
         }

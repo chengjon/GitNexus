@@ -10,10 +10,20 @@ import type {
   CallCompatibilityCallerResponse,
   CallCompatibilityWorkerDone,
   CallCompatibilityWorkerInput,
+  CallCompatibilityWorkerStop,
 } from './call-compatibility-worker.js';
 
 const input = validateWorkerData(workerData);
 const port = requirePort();
+
+// Cooperative stop (main → worker). Delivered at the next event-loop turn —
+// an in-flight native parse finishes first, then the thread exits instead of
+// starting further work. terminate() is forbidden: aimed at a thread inside
+// native code it aborts the whole process (Napi::Error, #2432; reproduced
+// 2026-11-24). `process.exit` inside a worker ends only this thread.
+port.on('message', (message: CallCompatibilityWorkerStop | CallCompatibilityCallerResponse) => {
+  if (message.type === 'stop') process.exit(0);
+});
 
 const groups = new Map<CallCompatibilityProvider, CallCompatibilityTarget[]>();
 for (const target of input.targets) {

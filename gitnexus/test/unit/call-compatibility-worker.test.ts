@@ -2,7 +2,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { checkCallCompatibilityInWorker } from '../../src/core/analysis/call-compatibility-worker.js';
+import {
+  callCompatibilityWorkerEntry,
+  checkCallCompatibilityInWorker,
+  type CallCompatibilityWorkerInput,
+} from '../../src/core/analysis/call-compatibility-worker.js';
 import { getProviderForFile } from '../../src/core/ingestion/languages/index.js';
 import { executeParameterized } from '../../src/core/lbug/pool-adapter.js';
 import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
@@ -108,3 +112,71 @@ it('degrades to caller-query-failed when the main-side caller query fails', asyn
   });
   expect(onError).toHaveBeenCalledWith('detect-changes:callers', expect.any(Error));
 });
+
+/**
+ * Regression (factor-pool 2026-11-24, Napi::Error SIGABRT): the hard timeout
+ * used to `worker.terminate()` a worker that was mid-native tree-sitter parse,
+ * which aborts the whole process (`Napi::Error` → std::terminate, #2432).
+ * The timeout must settle honestly and let the worker reach its own safe point.
+ *
+ * The incident's burn shape was caller-file parsing: one caller RPC, then one
+ * synchronous stretch parsing every caller source. 40 caller files of ~300KB
+ * (each under the 512KB cap, so none is skipped) keep that stretch running
+ * well past the (short) timeout; the old code terminate()ed mid-stretch.
+ */
+it('survives the hard timeout while the worker is mid-native-parse', async () => {
+  await writeModel('');
+  const pad = [];
+  for (let i = 0; i < 6000; i++) pad.push(`def pad_${i}(a=${i}): return a + ${i}`);
+  const callerBody = `from model import Invoice\ndef build():\n    Invoice(legacy=True)\n${pad.join('\n')}\n`;
+  const callers = [];
+  for (let n = 0; n < 40; n++) {
+    await fs.writeFile(path.join(dir, `caller${n}.py`), callerBody);
+    callers.push({ target: target.id, filePath: `caller${n}.py`, relationType: 'CALLS' });
+  }
+  vi.mocked(executeParameterized).mockResolvedValue(callers);
+
+  const onError = vi.fn();
+  const result = await check(onError, 2500);
+
+  expect(result).toEqual({
+    findings: [],
+    complete: false,
+    skipped: [{ reason: 'signature-check-timed-out' }],
+  });
+}, 60_000);
+
+/**
+ * The entry must honor a cooperative stop and exit its thread promptly. This
+ * spawn uses real modules (worker threads bypass vitest's mocks), so the
+ * caller RPC below is never answered — the parked await is exactly the kind
+ * of safe point the stop must be honored at.
+ */
+it('worker entry exits promptly when asked to stop', async () => {
+  const { Worker } = await import('node:worker_threads');
+  const entry = callCompatibilityWorkerEntry();
+  const worker = new Worker(entry.path, {
+    workerData: {
+      image: {
+        directory: dir,
+        scope: 'all',
+        files: [{ filePath: 'model.py', oldFilePath: 'model.py' }],
+      },
+      targets: [target],
+    } satisfies CallCompatibilityWorkerInput,
+    execArgv: entry.execArgv,
+  });
+  const exit = new Promise<number | null>((resolve) =>
+    worker.once('exit', (code) => resolve(code)),
+  );
+  let sawDone = false;
+  worker.on('message', (message: { type?: string }) => {
+    if (message.type === 'done') sawDone = true;
+  });
+  worker.postMessage({ type: 'stop' });
+
+  const code = await exit;
+  worker.unref();
+  expect(code).toBe(0);
+  expect(sawDone).toBe(false);
+}, 30_000);
