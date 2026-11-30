@@ -20,6 +20,7 @@
  * either don't trigger the call branch or skip this pass entirely.
  */
 
+import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
 import type { Range, Scope, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ElementAccessRoute, ScopeResolver } from '../contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -64,7 +65,7 @@ import {
  *  pathological recursion. */
 const COMPOUND_RECEIVER_MAX_DEPTH = 8;
 
-const MAP_TUPLE_SENTINEL_RE = /^__MAP_TUPLE_(\d+)__:(.+)$/;
+const MAP_TUPLE_SENTINEL_RE = /^__(ASYNC_)?MAP_TUPLE_(\d+)__:(.+)$/;
 
 /** Cast type the resolver can look up directly: a simple identifier. */
 const SIMPLE_CAST_TYPE_RE = /^[a-zA-Z_]\w*$/;
@@ -82,12 +83,14 @@ const SIMPLE_CAST_TYPE_RE = /^[a-zA-Z_]\w*$/;
 const UNPARSEABLE_CAST_TYPE_RE =
   /^[a-zA-Z_]\w*(?:\s*\.\s*[a-zA-Z_]\w*)*(?:\s*<[^()]*>)?(?:\s*\[\s*\])*$/;
 
-function parseMapTupleSentinel(text: string): { tupleIdx: number; rhs: string } | null {
+export function parseMapTupleSentinel(
+  text: string,
+): { tupleIdx: number; rhs: string; asynchronous: boolean } | null {
   const match = MAP_TUPLE_SENTINEL_RE.exec(text);
   if (match === null) return null;
-  const [, idxStr, rhs] = match;
+  const [, asyncPrefix, idxStr, rhs] = match;
   if (idxStr === undefined || rhs === undefined) return null;
-  return { tupleIdx: Number(idxStr), rhs };
+  return { tupleIdx: Number(idxStr), rhs, asynchronous: asyncPrefix !== undefined };
 }
 
 /**
@@ -359,6 +362,17 @@ function resolveConstructionExpressionClass(
         .filter((def): def is SymbolDefinition => def !== undefined && isClassLike(def.type));
       return namespaceMatches.length === 1 ? namespaceMatches[0] : undefined;
     }
+    const published = declaredNamespaceValue(
+      namespaceName,
+      exportedName,
+      inScope,
+      scopes,
+      options.lookupPosition,
+    );
+    if (published !== undefined) {
+      const def = published?.size === 1 ? published.values().next().value?.def : undefined;
+      return def && isClassLike(def.type) ? def : undefined;
+    }
   }
 
   const direct = findClassBindingInScope(inScope, calleeName, scopes, undefined, {
@@ -581,12 +595,9 @@ function classOfDeclaredType(
  * unique. A qualified miss is authoritative: the bare `rawName` cannot name
  * a different package's declaration just because it is unique in the repo.
  *
- * FROM THE MODULE SCOPE, not from `declaredAtScope`. The hook's qualifier names
- * a file-level import, and `declaredAtScope` is where the BINDING lives — a
- * scope that can bind the qualifier's own name. `vault *vault.Vault` as a field,
- * a parameter or a local is ordinary code, and asked from there the qualifier
- * `vault` found the receiver itself rather than the import, so the namespace
- * branch had no target files and the bare fallback refused the ambiguous name.
+ * Use the scope selected by the provider for lexical imports. For a plain
+ * spelling, start at the module so a parameter named after its file-level
+ * import (`vault *vault.Vault`) does not hide the qualifier.
  *
  * Exported for the simple-typeBinding case in `receiver-bound-calls`, so a
  * receiver typed through a field and one typed through a parameter cannot
@@ -604,9 +615,13 @@ export function classOfQualifiedTypeSpelling(
   const qualified = qualifiedTypeLookupSpelling?.(typeRef, scopes);
   if (qualified === null) return null;
   if (qualified === undefined || qualified === typeRef.rawName) return undefined;
-  const importScope = moduleScopeIdOf(typeRef.declaredAtScope, scopes) ?? typeRef.declaredAtScope;
+  const spelling = typeof qualified === 'string' ? qualified : qualified.spelling;
+  const importScope =
+    typeof qualified === 'string'
+      ? (moduleScopeIdOf(typeRef.declaredAtScope, scopes) ?? typeRef.declaredAtScope)
+      : qualified.scope;
   return (
-    resolveClassBindingForName(importScope, qualified, scopes, undefined, {
+    resolveClassBindingForName(importScope, spelling, scopes, undefined, {
       ...lookup,
       namespaceMemberVisible,
       uniqueQualifiedNameFallback: false,

@@ -27,6 +27,7 @@ export default defineConfig({
     hookTimeout: 120000,
     pool: 'forks',
     globals: true,
+    setupFiles: ['./test/helpers/java-fixture-ownership.ts'],
     // Keep the Vitest 4 mock lifecycle while upgrading the runner to Vitest 5.
     clearMocks: false,
     // Stable test identity across the Linux/macOS/Windows execution receipts.
@@ -67,8 +68,8 @@ export default defineConfig({
       provider: 'v8',
       include: ['src/**/*.ts'],
       exclude: [
+        '**/*.d.ts',
         'src/cli/index.ts', // CLI entry point (commander wiring)
-        'src/server/**', // HTTP server (requires network)
         'src/core/wiki/**', // Wiki generation (requires LLM)
       ],
       // Auto-ratchet: vitest bumps thresholds when coverage exceeds them.
@@ -116,7 +117,6 @@ export default defineConfig({
             'test/integration/incremental-worktree-context.test.ts',
             'test/integration/incremental-method-integrity.test.ts',
             'test/integration/go-incremental-method-owners.test.ts',
-            'test/integration/java-incremental-on-demand.test.ts',
             'test/integration/r-namespace-edit-incremental.test.ts',
             'test/integration/r-virtual-placeholder-incremental.test.ts',
             'test/integration/server-route-hook-config.test.ts',
@@ -136,11 +136,6 @@ export default defineConfig({
             'test/integration/local-backend.test.ts',
             'test/integration/bm25-symbol-hydration.test.ts',
             'test/integration/local-backend-calltool.test.ts',
-            'test/integration/spring-aop-mcp.test.ts',
-            // Native @ladybugdb/core: loads a real graph through loadGraphToLbug
-            // and asserts the Destination NULL/join invariant on the stored rows.
-            'test/integration/spring-destinations-lbug.test.ts',
-            'test/integration/spring-destinations-incremental.test.ts',
             'test/integration/search-core.test.ts',
             'test/integration/search-pool.test.ts',
             'test/integration/fts-description-search.test.ts',
@@ -153,13 +148,12 @@ export default defineConfig({
             'test/integration/lbug-close-handle-release.test.ts',
             'test/integration/api-impact-e2e.test.ts',
             'test/integration/shape-check-regression.test.ts',
-            'test/integration/java-class-impact.test.ts',
-            'test/integration/java-overload-impact-persistence.test.ts',
             'test/integration/class-impact-all-languages.test.ts',
             'test/integration/lbug-orphan-sidecar-recovery.test.ts',
             'test/integration/lbug-interrupted-checkpoint-recovery.test.ts',
             'test/integration/lbug-checkpoint-accounting.test.ts',
             'test/integration/lbug-rel-copy-page-padding.test.ts',
+            'test/integration/lbug-incremental-routes.test.ts',
             'test/integration/lbug-incremental-search.test.ts',
             'test/integration/lbug-readonly-init.test.ts',
             // Shared sibling store (#3352): each file runs real analyses and opens
@@ -181,7 +175,7 @@ export default defineConfig({
             'test/integration/group/manifest-resolve-symbol-2325.test.ts',
             'test/integration/group/manifest-synthetic-impact-lbug.test.ts',
             'test/integration/group/http-route-resolve-symbol.test.ts',
-            'test/integration/http-route-symbol-batch.test.ts',
+            'test/integration/group/sync-extraction-lease.test.ts',
             'test/integration/group/graphql-resolve-symbol.test.ts',
             'test/integration/fts-stemmer-sweep.test.ts',
             'test/integration/lbug-multiwriter-deadlock.test.ts',
@@ -226,7 +220,7 @@ export default defineConfig({
         test: {
           name: 'default',
           sequence: { groupOrder: 3 },
-          include: ['test/**/*.test.ts'],
+          include: ['test/{unit,integration}/**/*.test.ts'],
           exclude: [
             ...RESUMABLE_ANALYSIS_NATIVE_TESTS,
             'test/integration/analyze-dirty-snapshot.test.ts',
@@ -242,7 +236,6 @@ export default defineConfig({
             'test/integration/incremental-worktree-context.test.ts',
             'test/integration/incremental-method-integrity.test.ts',
             'test/integration/go-incremental-method-owners.test.ts',
-            'test/integration/java-incremental-on-demand.test.ts',
             'test/integration/r-namespace-edit-incremental.test.ts',
             'test/integration/r-virtual-placeholder-incremental.test.ts',
             'test/integration/server-route-hook-config.test.ts',
@@ -262,9 +255,6 @@ export default defineConfig({
             'test/integration/local-backend.test.ts',
             'test/integration/bm25-symbol-hydration.test.ts',
             'test/integration/local-backend-calltool.test.ts',
-            'test/integration/spring-aop-mcp.test.ts',
-            'test/integration/spring-destinations-lbug.test.ts',
-            'test/integration/spring-destinations-incremental.test.ts',
             'test/integration/search-core.test.ts',
             'test/integration/search-pool.test.ts',
             'test/integration/fts-description-search.test.ts',
@@ -277,13 +267,12 @@ export default defineConfig({
             'test/integration/lbug-close-handle-release.test.ts',
             'test/integration/api-impact-e2e.test.ts',
             'test/integration/shape-check-regression.test.ts',
-            'test/integration/java-class-impact.test.ts',
-            'test/integration/java-overload-impact-persistence.test.ts',
             'test/integration/class-impact-all-languages.test.ts',
             'test/integration/lbug-orphan-sidecar-recovery.test.ts',
             'test/integration/lbug-interrupted-checkpoint-recovery.test.ts',
             'test/integration/lbug-checkpoint-accounting.test.ts',
             'test/integration/lbug-rel-copy-page-padding.test.ts',
+            'test/integration/lbug-incremental-routes.test.ts',
             'test/integration/lbug-incremental-search.test.ts',
             'test/integration/lbug-readonly-init.test.ts',
             'test/integration/analyze-wal-checkpoint-failure.test.ts',
@@ -295,7 +284,7 @@ export default defineConfig({
             'test/integration/group/manifest-resolve-symbol-2325.test.ts',
             'test/integration/group/manifest-synthetic-impact-lbug.test.ts',
             'test/integration/group/http-route-resolve-symbol.test.ts',
-            'test/integration/http-route-symbol-batch.test.ts',
+            'test/integration/group/sync-extraction-lease.test.ts',
             'test/integration/group/graphql-resolve-symbol.test.ts',
             'test/integration/skills-e2e.test.ts',
             'test/integration/fts-extension-e2e.test.ts',

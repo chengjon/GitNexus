@@ -330,6 +330,17 @@ export type ReceiverMemberResolution =
       readonly detail?: string;
     };
 
+/** The executable target can be known even when no source signature was selected. */
+export type UnqualifiedCallResolution =
+  | ReceiverMemberResolution
+  | {
+      readonly kind: 'implementation';
+      readonly definition: SymbolDefinition;
+      readonly candidateIds: readonly string[];
+      /** A declaration whose return type every viable signature shares. */
+      readonly commonReturnSource?: SymbolDefinition;
+    };
+
 export interface ImportResolutionContext {
   readonly parsedFiles: readonly ParsedFile[];
   readonly parsedImport?: ParsedImport;
@@ -563,6 +574,14 @@ export interface ScopeResolver {
     repoPath: string,
     filePaths: readonly string[],
   ): Promise<unknown> | unknown;
+
+  /** Optional file-local discriminator for captures that depend on captured
+   * project metadata. The same tag reaches the worker and keys its cached facts. */
+  fileParseContext?(
+    filePath: string,
+    source: string,
+    resolutionConfig: unknown,
+  ): string | undefined;
 
   /**
    * Per-scope binding-merge precedence. The shared finalize pass
@@ -1038,7 +1057,9 @@ export interface ScopeResolver {
    * language whose wildcard import is `#include`, `require` or a package
    * fan-out, the same name in two files is an overload set or a redeclaration,
    * and refusing it would delete real edges (C++ arity-narrowed overloads
-   * across two headers). Forwarded to `FinalizeHooks.wildcardCollisionIsAmbiguous`.
+   * across two headers). With unfiltered wildcards, finalize builds the module's
+   * public export surface and uses it for namespace chains and named imports.
+   * Forwarded to `FinalizeHooks.wildcardCollisionIsAmbiguous`.
    */
   readonly exclusiveWildcardReexports?: boolean;
 
@@ -1232,6 +1253,11 @@ export interface ScopeResolver {
    */
   readonly isNamespaceMemberVisible?: (ctx: { readonly member: SymbolDefinition }) => boolean;
 
+  /** Which owned member kind can also name a type when qualified by this declaration. */
+  readonly qualifiedTypeMemberKind?: (
+    owner: SymbolDefinition,
+  ) => SymbolDefinition['type'] | undefined;
+
   /** Optional compatibility rule for bare class-name receivers. Runs before
    * namespace precedence selection, so an incompatible declaration cannot
    * hide a compatible declaration in an enclosing namespace. Value receivers
@@ -1254,10 +1280,9 @@ export interface ScopeResolver {
    * edge the current module's scope binds under that name; a hop that is
    * ambiguous — two files behind one handle disagree, or a name is both a
    * type and a republished module — resolves nothing rather than picking a
-   * first match. Off, the receiver-bound paths (Case 1, Case 2's
-   * namespace-qualified class, Case 3) keep their one-hop lookups exactly
-   * as they are, so no existing edge moves; Zig opts in (PR #1432 review,
-   * 8.10), whose module system is nothing but nested `const` handles.
+   * first match. Providers with an exclusive public export surface also walk
+   * published namespaces. Other providers keep their one-hop lookups unless
+   * they enable this flag, as Zig does for its nested module handles.
    */
   readonly resolveNamespaceChains?: boolean;
 
@@ -1783,6 +1808,16 @@ export interface ScopeResolver {
       }
     | undefined;
 
+  /** Select an owner when a declared receiver describes several possible types.
+   * Return null when the provider recognizes the type but cannot select a declaration. */
+  readonly selectReceiverTypeOwner?: (
+    receiver: TypeRef,
+    site: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+    model: SemanticModel,
+    isStaticOnly: (member: SymbolDefinition) => boolean,
+  ) => SymbolDefinition | null | undefined;
+
   /**
    * Optional language-specific member-lattice lookup. Runs for a resolved
    * simple receiver type before the generic flattened-MRO walk. Languages
@@ -1796,7 +1831,19 @@ export interface ScopeResolver {
     callsite: ReferenceSite,
     scopes: ScopeResolutionIndexes,
     model: SemanticModel,
+    /** When the receiver side is known, exclude members on the opposite side. */
+    excludeMember?: (member: SymbolDefinition) => boolean,
   ) => ReceiverMemberResolution | undefined;
+
+  /** Identify the binary declaration of a call with no workspace receiver
+   * target. Its signature is diagnostic evidence; it has no source graph node. */
+  readonly externalCallTarget?: (
+    filePath: string,
+    name: string,
+    range: ReferenceSite['atRange'],
+    scopes: ScopeResolutionIndexes,
+    model: SemanticModel,
+  ) => string | undefined;
 
   /** Opt this member lookup into compound, super and chained call receivers.
    * Existing providers retain their historical simple-receiver paths. */
@@ -1820,7 +1867,20 @@ export interface ScopeResolver {
     callsite: ReferenceSite,
     scopes: ScopeResolutionIndexes,
     model: SemanticModel,
+  ) => UnqualifiedCallResolution | undefined;
+
+  /** Select among explicit constructors once the written type has been resolved.
+   * A rejection is authoritative. Undefined keeps the shared arity-based lookup. */
+  readonly resolveConstructorCall?: (
+    owner: SymbolDefinition,
+    constructors: readonly SymbolDefinition[],
+    site: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+    model: SemanticModel,
   ) => ReceiverMemberResolution | undefined;
+
+  /** Interface members in this language have no runtime implementation of their own. */
+  readonly interfaceMembersAreTypeOnly?: boolean;
 
   /** Find an implementation of an already selected compile-time signature.
    * This is override matching, not overload applicability at a runtime subtype.
@@ -1975,6 +2035,39 @@ export interface ScopeResolver {
     },
   ) => void;
 
+  /** Global token pattern for a provider-validated type expression. A match
+   * spans a complete name, including qualifiers, so only free formals bind.
+   * Decline when the argument or expression lacks stable declaration identity. */
+  readonly qualifiedHeritageTypePattern?: (
+    type: string,
+    bindings: ReadonlyMap<string, string | null>,
+    shadowed?: ReadonlySet<string>,
+  ) => RegExp | undefined;
+
+  /** This composite requires the provider’s canonical spelling for heritage comparison. */
+  readonly needsHeritageTypeNormalization?: (type: string) => boolean;
+
+  /** A composite method signature needs the names bound in its own declaration. */
+  readonly needsScopedOverrideType?: (type: string) => boolean;
+  /** Provider-recognized type operand sites when a composite also declares identifiers. */
+  readonly heritageTypeOperands?: (
+    type: string,
+    bindings: ReadonlyMap<string, string | null>,
+    shadowed?: ReadonlySet<string>,
+  ) => Iterable<RegExpExecArray> | undefined;
+
+  /** Specialize an outer nullable formal according to its declaration's constraints. */
+  readonly specializeNullableHeritageFormal?: (
+    owner: SymbolDefinition,
+    formal: string,
+    actual: string,
+  ) => string | null;
+  /** Canonical comparison spelling, or null when a declaration cannot establish its type identity. */
+  readonly normalizeNullableHeritageSignature?: (
+    type: string,
+    declaration?: { scope: ScopeId; indexes: ScopeResolutionIndexes },
+  ) => string | null;
+
   /**
    * Optional fallback for an UNQUALIFIED inheritance base that the shared
    * chain (`resolveInheritanceBaseInScope`) could not bind. Consulted only by
@@ -2105,12 +2198,10 @@ export interface ScopeResolver {
    * from another package. Bare lookup remains available when this hook returns
    * no qualified spelling.
    *
-   * An import-relative qualifier must name a FILE-level import: it is looked up from the module
-   * scope enclosing `declaredAtScope`, never from `declaredAtScope` itself. That
-   * scope holds the binding, and the binding may carry the qualifier's own name
-   * — `vault *vault.Vault` as a field, parameter or local — which would shadow
-   * the import there. A language whose imports can be block-scoped needs a
-   * different anchor and must not return a spelling this rule would misread.
+   * A string names a file-level import and lookup starts at the enclosing module.
+   * This lets a parameter such as `vault *vault.Vault` share the import's name.
+   * A provider that binds imports lexically can return the scope that owns the
+   * visible namespace along with its spelling.
    *
    * The binding itself is deliberately NOT rewritten to keep the qualifier:
    * `rawName` has many readers, and the compound resolver reads a dotted one as
@@ -2124,7 +2215,7 @@ export interface ScopeResolver {
   readonly qualifiedTypeLookupSpelling?: (
     typeRef: TypeRef,
     scopes?: ScopeResolutionIndexes,
-  ) => string | null | undefined;
+  ) => string | { readonly spelling: string; readonly scope: ScopeId } | null | undefined;
 
   /**
    * Whether the compound-receiver resolver should strip C-style cast
@@ -2224,6 +2315,8 @@ export interface ScopeResolver {
     parsedFiles: readonly ParsedFile[],
     indexes: ScopeResolutionIndexes,
     ctx: {
+      /** Read-only member lookup for a range expression whose type depends on overload selection. */
+      readonly model?: SemanticModel;
       readonly fileContents: ReadonlyMap<string, string>;
       readonly treeCache?: { get(filePath: string): unknown };
     },

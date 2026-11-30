@@ -34,14 +34,35 @@
  * would mark every declaration in such a file exported.
  */
 
-import type { SyntaxNode } from './utils/ast-helpers.js';
+import type { Capture, SymbolDefinition } from 'gitnexus-shared';
+import { canonicalModuleExportName, decodeIdentifierEscapes } from './utils/ecmascript-literals.js';
+import { sourceRangeKey, syntheticCapture, type SyntaxNode } from './utils/ast-helpers.js';
+
+interface LocalExportSpecifier {
+  readonly publicName: SyntaxNode;
+  readonly typeOnly: boolean;
+}
+
+type EsmPublication = Pick<
+  SymbolDefinition,
+  'namedExports' | 'typeOnlyExports' | 'isDefaultExport'
+>;
+
+export type ConditionalEsmExports = {
+  readonly hasModuleSyntax: boolean;
+  readonly declarations: Record<string, EsmPublication>;
+};
 
 export interface EsmExportEvidence {
   /** Local names published by `export { … }`, `export default <id>`, `export = <id>`. */
   readonly namedLocals: ReadonlySet<string>;
+  /** Source-less export specifiers, keyed by the canonical local binding. */
+  readonly localSpecifiers?: ReadonlyMap<string, readonly LocalExportSpecifier[]>;
   /** The file exports through a CommonJS assignment: a plain "not under
    *  `export`" is no verdict there. */
   readonly commonJs: boolean;
+  /** Positive ESM declarations for a mixed file whose package or compiler determines the format. */
+  readonly conditionalEsmExports?: ConditionalEsmExports;
   /** Local published as the default export by `export default <id>` or
    *  `export { <id> as default }`. */
   readonly defaultLocal: string | undefined;
@@ -249,6 +270,32 @@ const NESTING_BOUNDARIES: ReadonlySet<string> = new Set([
   // their `module`/`internal_module` and `statement_block` nodes above.
 ]);
 
+/** Static module declarations and import.meta are module syntax; import() also runs in scripts. */
+export function hasEsmSyntax(root: SyntaxNode, sourceText?: string): boolean {
+  return (
+    root.namedChildren.some(
+      (stmt) => stmt.type === 'import_statement' || stmt.type === 'export_statement',
+    ) ||
+    ((sourceText === undefined || sourceText.includes('import')) &&
+      root.descendantsOfType('meta_property').some((meta) => meta.firstChild?.type === 'import'))
+  );
+}
+
+/** Source-less export clauses bind each public spelling to a local declaration. */
+export function* localExportSpecifiers(statement: SyntaxNode, clause: SyntaxNode) {
+  const erased = statement.children.some((token) => token.type === 'type');
+  for (const spec of clause.namedChildren) {
+    if (spec.type !== 'export_specifier') continue;
+    const local = spec.childForFieldName('name');
+    if (!local) continue;
+    yield {
+      name: decodeIdentifierEscapes(local.text),
+      publicName: spec.childForFieldName('alias') ?? local,
+      typeOnly: erased || spec.children.some((token) => token.type === 'type'),
+    };
+  }
+}
+
 /**
  * Scan a file's top level once. `undefined` means the file's export surface
  * cannot be read at all (ambient `.d.ts`), so no marker should be emitted.
@@ -256,15 +303,18 @@ const NESTING_BOUNDARIES: ReadonlySet<string> = new Set([
 export function collectEsmExportEvidence(
   root: SyntaxNode,
   filePath: string,
+  sourceText?: string,
+  format?: 'commonjs' | 'esm',
 ): EsmExportEvidence | undefined {
   if (filePath.endsWith('.d.ts')) return undefined;
   const namedLocals = new Set<string>();
+  let localSpecifiers: Map<string, LocalExportSpecifier[]> | undefined;
   // Every local named as the default; two different ones (invalid input) name none.
   const defaultLocals = new Set<string>();
   // Any CommonJS export surface anywhere in the file — a direct `module.exports
   // = …`, an alias (`const m = module.exports; m.x = …`), an `exports.x` — means
   // "not under `export`" says nothing.
-  let commonJs = hasCommonJsExportSurface(root);
+  let commonJs = format !== 'esm' && hasCommonJsExportSurface(root);
   for (const stmt of root.namedChildren) {
     if (stmt.type === 'export_statement') {
       // `export { a } from './x'` / `export type { T } from './t'` re-export
@@ -273,28 +323,44 @@ export function collectEsmExportEvidence(
       if (stmt.childForFieldName('source') !== null) continue;
       for (const child of stmt.namedChildren) {
         if (child.type === 'export_clause') {
-          for (const spec of child.namedChildren) {
-            if (spec.type !== 'export_specifier') continue;
-            const name = spec.childForFieldName('name')?.text;
-            if (name === undefined || name === '') continue;
+          for (const { name, publicName, typeOnly } of localExportSpecifiers(stmt, child)) {
             namedLocals.add(name);
-            // `export { f as default }`: TS parses the alias as an identifier,
-            // JS as an anonymous `default` token, so compare text, not type.
-            if (spec.childForFieldName('alias')?.text === 'default') defaultLocals.add(name);
+            localSpecifiers ??= new Map();
+            let entries = localSpecifiers.get(name);
+            if (!entries) {
+              entries = [];
+              localSpecifiers.set(name, entries);
+            }
+            entries.push({ publicName, typeOnly });
+            if (!typeOnly && canonicalModuleExportName(publicName.text) === 'default')
+              defaultLocals.add(name);
           }
         } else if (child.type === 'identifier') {
           // `export default f;` and TS `export = f;`. Only the former names a
           // default: `export =` binds `import X from` only under esModuleInterop.
-          namedLocals.add(child.text);
-          if (isDefaultExportStatement(stmt)) defaultLocals.add(child.text);
+          namedLocals.add(decodeIdentifierEscapes(child.text));
+          if (isDefaultExportStatement(stmt))
+            defaultLocals.add(decodeIdentifierEscapes(child.text));
         }
       }
-    } else if (hasTopLevelThisExportAssignment(stmt)) {
+    } else if (format !== 'esm' && hasTopLevelThisExportAssignment(stmt)) {
       commonJs = true;
     }
   }
   const [defaultLocal] = defaultLocals.size === 1 ? defaultLocals : [];
-  return { namedLocals, commonJs, defaultLocal };
+  return {
+    namedLocals,
+    localSpecifiers,
+    commonJs,
+    defaultLocal,
+    ...(commonJs &&
+      format !== 'commonjs' && {
+        conditionalEsmExports: {
+          hasModuleSyntax: hasEsmSyntax(root, sourceText),
+          declarations: {},
+        },
+      }),
+  };
 }
 
 function isDefaultExportStatement(stmt: SyntaxNode): boolean {
@@ -309,7 +375,12 @@ function isDefaultExportStatement(stmt: SyntaxNode): boolean {
  * nested functions of the same name out.
  */
 export function isEsmDefaultExport(nameNode: SyntaxNode, evidence: EsmExportEvidence): boolean {
-  if (evidence.defaultLocal === nameNode.text) return true;
+  if (nameNode.type === 'default' && nameNode.parent?.type === 'export_statement') return true;
+  if (
+    evidence.defaultLocal !== undefined &&
+    evidence.defaultLocal === decodeIdentifierEscapes(nameNode.text)
+  )
+    return true;
   const declaration = nameNode.parent;
   const statement = declaration?.parent;
   return (
@@ -317,6 +388,54 @@ export function isEsmDefaultExport(nameNode: SyntaxNode, evidence: EsmExportEvid
     statement.childForFieldName('declaration')?.id === declaration?.id &&
     isDefaultExportStatement(statement)
   );
+}
+
+function hasNamedExportDeclaration(nameNode: SyntaxNode): boolean {
+  for (let declaration = nameNode.parent; declaration !== null; declaration = declaration.parent) {
+    const statement = declaration.parent;
+    if (
+      statement?.type === 'export_statement' &&
+      statement.childForFieldName('declaration')?.id === declaration.id
+    ) {
+      return !isDefaultExportStatement(statement);
+    }
+  }
+  return false;
+}
+
+function removeValueExports(erased: Set<string>, names: ReadonlySet<string>): void {
+  if (erased.size === 0) return;
+  for (const spelling of names) {
+    const canonical = canonicalModuleExportName(spelling);
+    if (canonical !== null) erased.delete(canonical);
+  }
+}
+
+/** Explicit public spellings for an aliased or default binding. */
+export function namedEsmPublications(
+  nameNode: SyntaxNode,
+  evidence: EsmExportEvidence,
+  isDefault: boolean,
+): { namedExports: string[]; typeOnlyExports?: string[] } | undefined {
+  const specifiers = evidence.localSpecifiers?.get(decodeIdentifierEscapes(nameNode.text));
+  if (!isDefault && !specifiers) return undefined;
+  const names = new Set<string>();
+  const erased = new Set<string>();
+  for (const { publicName, typeOnly } of specifiers ?? []) {
+    const canonical = canonicalModuleExportName(publicName.text);
+    if (canonical === null) continue;
+    if (typeOnly) erased.add(canonical);
+    else if (canonical !== 'default') names.add(publicName.text);
+  }
+  if (hasNamedExportDeclaration(nameNode)) names.add(nameNode.text);
+  if (isDefault) erased.delete('default');
+  removeValueExports(erased, names);
+  if (!isDefault && erased.size === 0 && names.size === 1 && names.has(nameNode.text))
+    return undefined;
+  return {
+    namedExports: [...names],
+    ...(erased.size ? { typeOnlyExports: [...erased] } : {}),
+  };
 }
 
 /** Is `object` the value of a top-level `module.exports = { … }` assignment? */
@@ -341,6 +460,7 @@ function isModuleExportsObject(object: SyntaxNode): boolean {
 export function esmExportVerdict(
   nameNode: SyntaxNode,
   evidence: EsmExportEvidence,
+  commonJs = evidence.commonJs,
 ): boolean | undefined {
   // The name node's own declaration node is where the walk starts; the
   // declaration itself (a `method_definition`, a `function_declaration`) must
@@ -361,8 +481,9 @@ export function esmExportVerdict(
     if (current.type === 'object') {
       // `module.exports = { alpha() {} }`: the literal's own members are the
       // module's exports. Any other object literal is a nesting boundary.
-      if (isModuleExportsObject(current) && nameNode.parent?.parent?.id === current.id) return true;
-      return evidence.commonJs ? undefined : false;
+      if (commonJs && nameNode.parent?.parent?.id === current.id && isModuleExportsObject(current))
+        return true;
+      return commonJs ? undefined : false;
     }
     if (NESTING_BOUNDARIES.has(current.type) && current.id !== nameNode.parent?.id) {
       // `var` crosses blocks but never a function/namespace boundary. A
@@ -371,11 +492,75 @@ export function esmExportVerdict(
         current = current.parent;
         continue;
       }
-      return evidence.commonJs ? undefined : false;
+      return commonJs ? undefined : false;
     }
     current = current.parent;
   }
   if (underExport) return true;
-  if (evidence.commonJs) return undefined;
-  return evidence.namedLocals.has(nameNode.text);
+  if (commonJs) return undefined;
+  return (
+    evidence.namedLocals.size > 0 &&
+    evidence.namedLocals.has(decodeIdentifierEscapes(nameNode.text))
+  );
+}
+
+/** Synthetic ESM defaults have no lexical name for the ordinary declaration walk. */
+export function recordEsmDefault(evidence: EsmExportEvidence | undefined, name?: Capture): void {
+  if (name && evidence?.conditionalEsmExports) {
+    evidence.conditionalEsmExports.declarations[sourceRangeKey(name.range)] = {
+      isDefaultExport: true,
+      namedExports: [],
+    };
+  }
+}
+
+/** Attach the same module export evidence to both grammar providers' declarations. */
+export function addEsmExportMarkerCaptures(
+  grouped: Record<string, Capture>,
+  nameNode: SyntaxNode | undefined,
+  evidence: EsmExportEvidence | undefined,
+): void {
+  if (!evidence) return;
+  const name = grouped['@declaration.name'];
+  const esm = evidence.conditionalEsmExports;
+  if (esm?.hasModuleSyntax && name) {
+    if (grouped['@declaration.is-default-export']?.text === 'true') {
+      recordEsmDefault(evidence, name);
+    } else if (nameNode && esmExportVerdict(nameNode, evidence, false)) {
+      const isDefault = isEsmDefaultExport(nameNode, evidence);
+      esm.declarations[sourceRangeKey(name.range)] = {
+        ...(isDefault && { isDefaultExport: true }),
+        ...namedEsmPublications(nameNode, evidence, isDefault),
+      };
+    }
+  }
+  if (!nameNode) return;
+  const verdict = esmExportVerdict(nameNode, evidence);
+  if (verdict === undefined) return;
+  grouped['@declaration.is-exported'] = syntheticCapture(
+    '@declaration.is-exported',
+    nameNode,
+    String(verdict),
+  );
+  if (!verdict) return;
+  const isDefault = isEsmDefaultExport(nameNode, evidence);
+  if (isDefault)
+    grouped['@declaration.is-default-export'] = syntheticCapture(
+      '@declaration.is-default-export',
+      nameNode,
+      'true',
+    );
+  const names = namedEsmPublications(nameNode, evidence, isDefault);
+  if (names === undefined) return;
+  grouped['@declaration.named-exports'] = syntheticCapture(
+    '@declaration.named-exports',
+    nameNode,
+    JSON.stringify(names.namedExports),
+  );
+  if (names.typeOnlyExports)
+    grouped['@declaration.type-only-exports'] = syntheticCapture(
+      '@declaration.type-only-exports',
+      nameNode,
+      JSON.stringify(names.typeOnlyExports),
+    );
 }

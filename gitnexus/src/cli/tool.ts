@@ -1,3 +1,4 @@
+import { resolveDetectChangesScope } from '../core/detect-changes-scope.js';
 /**
  * Direct CLI Tool Commands
  *
@@ -482,6 +483,11 @@ export async function detectChangesCommand(options?: {
   branch?: string;
   limit?: string;
 }): Promise<void> {
+  const selection = resolveDetectChangesScope(options?.scope, options?.baseRef);
+  if ('error' in selection) {
+    output(selection, formatDetectChangesResult);
+    return;
+  }
   const limit = parseLimit(options?.limit);
   // Post-mortem anchor (factor-pool runaway, 2026-11-23): attribute a runaway
   // process to its PID plus the heap/file-size budget it ran with.
@@ -503,7 +509,7 @@ export async function detectChangesCommand(options?: {
   const backend = await getBackend();
   try {
     const result = await backend.callTool('detect_changes', {
-      scope: options?.scope || 'unstaged',
+      scope: selection.scope,
       base_ref: options?.baseRef,
       repo: options?.repo,
       cwd: options?.cwd,

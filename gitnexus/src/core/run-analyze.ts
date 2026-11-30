@@ -42,6 +42,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'child_process';
 import { isDeepStrictEqual } from 'node:util';
 import { retryRename } from '../storage/fs-atomic.js';
+import { forceGc } from '../storage/parsedfile-store.js';
 import { assertLbugPublicationReady, consolidateLbugForPublication } from './lbug/publication.js';
 import { requireExclusiveIndexLock, sweepStagingArtifacts } from '../storage/index-lock.js';
 import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
@@ -931,6 +932,7 @@ import {
   DEFAULT_EMBEDDING_NODE_LIMIT,
 } from './embedding-mode.js';
 import type { GraphEmitManifest } from './lbug/graph-emit-sink.js';
+import { isConstrainedPdgBuild } from './analysis-resource-budget.js';
 
 /**
  * Relationships RESIDENT in the in-memory graph, excluding the PDG layers —
@@ -2091,14 +2093,19 @@ async function runFullAnalysisInner(
 ): Promise<AnalyzeResult> {
   const ftsDisabledReason = resolveFtsDisableReason(options.skipFts);
   const initAnalysisLbug = (dbPath: string, readOnly = false) => {
-    if (options.resources) {
+    const budget = options.resources;
+    if (budget) {
       const sizedPool = getEffectiveBufferPoolSize();
-      const ceiling = options.resources.parse.graphPoolBytes;
+      const ceiling = budget.parse.graphPoolBytes;
+      // COPY and FTS allocate per-thread workspaces while the PDG is still
+      // resident. Serialize writes in the measured 6 GiB case (one requested
+      // parser worker; see isConstrainedPdgBuild).
+      const serialPdgWrite = !readOnly && isConstrainedPdgBuild(options.pdg, budget);
       return initLbug(dbPath, {
         skipFts: readOnly || !!ftsDisabledReason,
         ...(readOnly ? { readOnly: true } : {}),
         bufferPoolBytes: Math.min(sizedPool || ceiling, ceiling),
-        threads: options.resources.parse.nativeThreads,
+        threads: serialPdgWrite ? 1 : budget.parse.nativeThreads,
       });
     }
     if (readOnly) return initLbug(dbPath, { readOnly: true, skipFts: true });
@@ -3885,6 +3892,7 @@ async function runFullAnalysisInner(
   // Used both to drive the incremental DB writeback (when eligible) and to
   // populate meta.json.fileHashes for the next run.
   const allFilePaths: string[] = [];
+  const freshRouteOwners = new Map<string, string>();
   let descriptionBytes = 0;
   pipelineResult.graph.forEachNode((n) => {
     const description = n.properties?.description;
@@ -3892,6 +3900,8 @@ async function runFullAnalysisInner(
     if (n.label === 'File') {
       const fp = n.properties?.filePath as string | undefined;
       if (fp) allFilePaths.push(fp);
+    } else if (n.label === 'Route' && typeof n.properties.filePath === 'string') {
+      freshRouteOwners.set(n.id, n.properties.filePath);
     }
   });
   const newFileHashes = inputFileHashes
@@ -3954,7 +3964,10 @@ async function runFullAnalysisInner(
   }
 
   const hashDiff = isIncremental
-    ? diffFileHashes(newFileHashes, existingMeta!.fileHashes)
+    ? diffFileHashes(newFileHashes, existingMeta!.fileHashes, {
+        current: pipelineResult.fileParseContexts,
+        stored: existingMeta!.fileParseContexts,
+      })
     : undefined;
 
   // #3016: `skipDerivedGraphPhases` was decided BEFORE the pipeline, from the
@@ -4484,6 +4497,28 @@ async function runFullAnalysisInner(
       //    and extractChangedSubgraph — asymmetry between the two would
       //    leave stale rows or PK-conflict at COPY time.
       const effectiveWriteSet = computeEffectiveWriteSet(pipelineResult.graph, writableFiles);
+
+      // A mount can disappear along with its import while the route's handler file
+      // stays unchanged. The new graph has no boundary edge to that old route.
+      const deletedFiles = new Set(hashDiff.deleted);
+      const persistedRoutes = await executeQuery(
+        'MATCH (r:Route) RETURN r.id AS id, r.filePath AS filePath',
+      ).catch(async (error: unknown) => {
+        // This read can trip a blocked checkpoint before write-set expansion is complete.
+        await saveIncrementalDirtyState('effective-write-set', { importerExpansion });
+        throw error;
+      });
+      for (const { id, filePath } of persistedRoutes) {
+        if (typeof id !== 'string' || typeof filePath !== 'string') continue;
+        if (freshRouteOwners.get(id) === filePath) {
+          freshRouteOwners.delete(id);
+          continue;
+        }
+
+        if (!deletedFiles.has(filePath)) effectiveWriteSet.add(filePath);
+      }
+      // Includes newly distinct routes that previously shared an ID with a different owner.
+      for (const owner of freshRouteOwners.values()) effectiveWriteSet.add(owner);
 
       const springConfigChanged =
         hashDiff.toWrite.some((filePath) => classifySpringConfigFile(filePath) !== null) ||
@@ -5221,6 +5256,12 @@ async function runFullAnalysisInner(
       );
       progress('fts', 90, 'Search indexes skipped (previous native abort)');
     } else if (ftsAvailable) {
+      if (!isIncremental && options.pdg && options.resources?.automatic === false) {
+        // COPY is complete. Reclaim spare V8 pages before native tokenization
+        // when they occupy a substantial fraction of the database reservation.
+        const { heapTotal, heapUsed } = process.memoryUsage();
+        if (heapTotal - heapUsed >= options.resources.parse.graphPoolBytes / 2) forceGc();
+      }
       // Degrade rather than throw: createSearchFTSIndexes re-tokenizes every
       // stored row on every run, so a native tokenizer error on a single
       // pre-existing row (#2544/#2546) must not discard this run's otherwise-
@@ -6246,6 +6287,9 @@ async function runFullAnalysisInner(
       // Embedding sync also needs snapshot identity for non-git checkouts.
       // Incremental DB eligibility still independently requires repoHasGit.
       fileHashes: newFileHashesRecord,
+      ...(pipelineResult.fileParseContexts?.size
+        ? { fileParseContexts: Object.fromEntries(pipelineResult.fileParseContexts) }
+        : {}),
       // Recorded only where a resolution group exists. A file's entry moves
       // to its new digest only when this run wrote that file's rows.
       fileRowDigests:

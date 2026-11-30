@@ -870,6 +870,10 @@ function typeParameterNamesInScope(
     const id = chain[i]!;
     const scope = scopes.scopeTree.getScope(id);
     let own: Set<string> | undefined;
+    if (scope?.typeParameters?.length) {
+      own = new Set(inherited);
+      for (const parameter of scope.typeParameters) own.add(parameter.name);
+    }
     for (const def of scope?.ownedDefs ?? []) {
       if (def.typeParameters === undefined) continue;
       if (scope === undefined || !declarationOpenedScope(def, scope)) continue;
@@ -937,6 +941,8 @@ function typeParameterAt(
   while (cursor !== null && !seen.has(cursor)) {
     seen.add(cursor);
     const scope = scopes.scopeTree.getScope(cursor);
+    const local = scope?.typeParameters?.find((parameter) => parameter.name === name);
+    if (local) return local;
     for (const def of scope?.ownedDefs ?? []) {
       const hit = def.typeParameters?.find((parameter) => parameter.name === name);
       if (hit !== undefined) return hit;
@@ -1061,16 +1067,32 @@ export function findClassBindingInScope(
       const targetFiles = new Set(
         rootClaim.imports.flatMap((edge) =>
           edge.kind === 'namespace' && edge.targetFile !== null && edge.linkStatus !== 'unresolved'
-            ? [edge.targetFile]
+            ? [edge.namespaceTargetFile ?? edge.targetFile]
             : [],
         ),
       );
       const candidates = new Map<string, SymbolDefinition>();
       const memberName = receiverName.slice(rootName.length).replace(/^[.:]+/, '');
       for (const target of targetFiles) {
-        const exports = scopes.namespaceExportsByFile?.get(target);
-        if (exports === undefined) continue;
-        const def = exports.get(memberName);
+        const published = scopes.moduleExports;
+        let def: SymbolDefinition | undefined;
+        if (published === undefined) {
+          def = scopes.namespaceExportsByFile?.get(target)?.get(memberName);
+        } else {
+          let modulePath: string | undefined = target;
+          const segments = memberName.split('.');
+          for (const segment of segments.slice(0, -1)) {
+            const namespace =
+              modulePath === undefined ? undefined : published.get(modulePath, segment);
+            modulePath =
+              lookup?.purpose === 'value' && namespace?.typeOnly
+                ? undefined
+                : namespace?.namespaceTargetFile;
+          }
+          const exported =
+            modulePath === undefined ? undefined : published.get(modulePath, segments.at(-1)!);
+          if (lookup?.purpose !== 'value' || !exported?.typeOnly) def = exported?.def;
+        }
         if (
           def !== undefined &&
           isClassLike(def.type) &&
@@ -1094,6 +1116,7 @@ export function findClassBindingInScope(
             def !== undefined &&
             isClassLike(def.type) &&
             targetFiles.has(def.filePath) &&
+            scopes.moduleExports === undefined &&
             !scopes.namespaceExportsByFile?.has(def.filePath) &&
             namespaceImportAllowsMember(
               startScope,
@@ -2235,7 +2258,7 @@ export function populateClassOwnedMembers(parsed: ParsedFile): void {
   const qualify = (def: SymbolDefinition, classDef: SymbolDefinition): void => {
     const q = def.qualifiedName;
     if (q === undefined || q.length === 0) return;
-    if (q.includes('.')) return; // already qualified (dotted)
+    if (q.includes('.') && q !== def.literalMemberName) return; // already qualified
     // A synthesized anonymous-class def (Java `$`-chain binary name,
     // #2550/#2555 — `M3$2`, `EnumWrap$Mode$1`) already carries its
     // COMPLETE name. Prefixing it (`M3.M3$2`) desyncs from the
